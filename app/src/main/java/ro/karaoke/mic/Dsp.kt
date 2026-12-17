@@ -158,8 +158,11 @@ class FeedbackSuppressor(private val sr: Int) {
     private val re = DoubleArray(n)
     private val im = DoubleArray(n)
     private val window = DoubleArray(n) { 0.5 - 0.5 * cos(2 * PI * it / (n - 1)) }
-    private var candBin = -1
-    private var candCount = 0
+    private var counts = IntArray(n / 2)
+    private var newCounts = IntArray(n / 2)
+    private val power = DoubleArray(n / 2)
+    private val peaks = IntArray(6)
+    private val peakFreq = DoubleArray(6)
 
     class Notch(var freq: Double, var depthDb: Double) { val f = Biquad() }
     val notches = ArrayList<Notch>()
@@ -167,7 +170,7 @@ class FeedbackSuppressor(private val sr: Int) {
 
     @Volatile var version = 0; private set   // crește când apare un filtru nou (pentru afișare)
 
-    fun reset() { notches.clear(); candBin = -1; candCount = 0; version++ }
+    fun reset() { notches.clear(); counts.fill(0); version++ }
 
     fun process(x: Float, sensitivity: Int): Float {
         ring[ringPos] = x
@@ -184,41 +187,82 @@ class FeedbackSuppressor(private val sr: Int) {
             im[i] = 0.0
         }
         fft(re, im)
-        val lo = (150.0 * n / sr).toInt().coerceAtLeast(1)
+        for (k in 0 until n / 2) power[k] = re[k] * re[k] + im[k] * im[k]
+        val lo = (150.0 * n / sr).toInt().coerceAtLeast(2)
         val hi = (9000.0 * n / sr).toInt().coerceAtMost(n / 2 - 2)
-        var sum = 0.0
-        var peak = 0.0
-        var pk = -1
-        for (k in lo..hi) {
-            val p = re[k] * re[k] + im[k] * im[k]
-            sum += p
-            if (p > peak) { peak = p; pk = k }
-        }
-        if (pk < 0 || sum <= 0) { candCount = 0; return }
-        val mean = sum / (hi - lo + 1)
-        val papr = 10 * log10(peak / mean)
-        // nivelul absolut al vârfului (dBFS aproximativ)
-        val peakDb = 10 * log10(peak) - 20 * log10(n / 4.0)
-        // sensibilitate 1..10 -> prag 30 dB .. 14 dB
-        val need = 30.0 - (sensitivity.coerceIn(1, 10) - 1) * (16.0 / 9)
-        if (papr > need && peakDb > -45) {
-            if (candBin >= 0 && abs(pk - candBin) <= 1) candCount++ else { candBin = pk; candCount = 1 }
-            if (candCount >= 5) {
-                addNotch(interpolate(pk))
-                candCount = 0
+        val from = (60.0 * n / sr).toInt().coerceAtLeast(2)
+
+        // cele mai puternice 6 vârfuri (la cel puțin 4 binuri unul de altul)
+        var np = 0
+        while (np < peaks.size) {
+            var best = -1
+            var bv = 0.0
+            for (k in from..hi) {
+                val p = power[k]
+                if (p > bv && p >= power[k - 1] && p >= power[k + 1]) {
+                    var far = true
+                    for (j in 0 until np) if (abs(k - peaks[j]) <= 3) { far = false; break }
+                    if (far) { bv = p; best = k }
+                }
             }
-        } else {
-            candCount = 0
+            if (best < 0) break
+            peaks[np] = best
+            peakFreq[np] = interpolate(best)
+            np++
         }
+
+        // nivelul de fond = mediana spectrului
+        val band = power.copyOfRange(lo, hi + 1)
+        band.sort()
+        val floor = band[band.size / 2] + 1e-30
+
+        // sensibilitate 1..10: cât trebuie să iasă vârful peste fond (40..20 dB) și cât timp (~200..100 ms)
+        val sens = sensitivity.coerceIn(1, 10)
+        val need = 40.0 - (sens - 1) * (20.0 / 9)
+        val hops = 20 - sens
+
+        newCounts.fill(0)
+        for (i in 0 until np) {
+            val k = peaks[i]
+            if (k < lo) continue
+            val pk = power[k]
+            val papr = 10 * log10(pk / floor)
+            val peakDb = 10 * log10(pk) - 20 * log10(n / 4.0)
+            // fluieratul e un ton pur: fără armonici proprii (2f, 3f)
+            val phpr = 10 * log10(pk / (max(bandPower(k * 2), bandPower(k * 3)) + 1e-30))
+            // și nu e armonica altei note puternice (vocea are armonici la multipli exacți)
+            var harmonic = false
+            for (j in 0 until np) {
+                if (j == i || power[peaks[j]] < pk * 1e-3) continue
+                val h = Math.round(peakFreq[i] / peakFreq[j]).toInt()
+                if (h >= 2 && abs(peakFreq[i] - h * peakFreq[j]) <= 0.6 + h * 0.12) { harmonic = true; break }
+            }
+            if (papr > need && phpr > 25 && peakDb > -45 && !harmonic) {
+                var c = max(counts[k - 1], max(counts[k], counts[k + 1])) + 1
+                if (c >= hops) {
+                    addNotch(peakFreq[i] * sr / n)
+                    c = 0
+                }
+                newCounts[k] = c
+            }
+        }
+        val t = counts; counts = newCounts; newCounts = t
     }
 
+    /** Puterea maximă în jurul binului [k] (±1); 0 dacă iese din spectru. */
+    private fun bandPower(k: Int): Double {
+        if (k < 2 || k >= n / 2 - 1) return 0.0
+        return max(power[k - 1], max(power[k], power[k + 1]))
+    }
+
+    /** Poziția exactă a vârfului (în binuri), prin interpolare parabolică. */
     private fun interpolate(k: Int): Double {
-        val a = ln(re[k - 1] * re[k - 1] + im[k - 1] * im[k - 1] + 1e-30)
-        val b = ln(re[k] * re[k] + im[k] * im[k] + 1e-30)
-        val c = ln(re[k + 1] * re[k + 1] + im[k + 1] * im[k + 1] + 1e-30)
+        val a = ln(power[k - 1] + 1e-30)
+        val b = ln(power[k] + 1e-30)
+        val c = ln(power[k + 1] + 1e-30)
         val d = a - 2 * b + c
         val off = if (d != 0.0) 0.5 * (a - c) / d else 0.0
-        return (k + off.coerceIn(-0.5, 0.5)) * sr / n
+        return k + off.coerceIn(-0.5, 0.5)
     }
 
     private fun addNotch(freq: Double) {

@@ -55,11 +55,28 @@ class MicEngine(private val ctx: Context) {
             Karaoke.status = if (fallbackNote && !usedFast) "Pornit (motorul rapid n-a mers, folosesc normal)" else "Pornit"
             Karaoke.controlsChanged()
 
+            // diagnosticul cere informații de la Android (durează); îl facem pe alt fir, nu pe cel audio
+            val diagThread = Thread({
+                while (!stop) {
+                    try {
+                        sysInfo = systemInfo(io)
+                        Karaoke.outputName = Karaoke.outputLabel(io.outputDevice())
+                    } catch (_: Exception) {}
+                    try { Thread.sleep(700) } catch (_: InterruptedException) { break }
+                }
+            }, "karaoke-diag").apply { isDaemon = true; start() }
+
             var lastUi = 0L
             var lastDiag = 0L
+            var errors = 0
             while (!stop) {
                 val n = io.read(buf, buf.size)
-                if (n <= 0) continue
+                if (n <= 0) {
+                    if (++errors > 200) { Karaoke.status = "Microfonul sau ieșirea s-a deconectat"; break }
+                    Thread.sleep(5)
+                    continue
+                }
+                errors = 0
 
                 if (Karaoke.resetFeedback) { Karaoke.resetFeedback = false; chain.feedback.reset() }
                 if (Karaoke.bufferBursts != bursts) { bursts = Karaoke.bufferBursts; io.setBufferBursts(bursts) }
@@ -84,12 +101,12 @@ class MicEngine(private val ctx: Context) {
                 val now = System.currentTimeMillis()
                 if (now - lastUi > 100) {
                     lastUi = now
-                    Karaoke.outputName = Karaoke.outputLabel(io.outputDevice())
                     Karaoke.latencyMs = (io.outputBufferFrames() + io.blockFrames) * 1000 / io.sampleRate
                     if (now - lastDiag > 500) { lastDiag = now; Karaoke.diag = diagnostics(io, chain) }
                     Karaoke.changed()
                 }
             }
+            diagThread.interrupt()
         } catch (e: Exception) {
             Karaoke.status = "Eroare: ${e.message}"
         } finally {
@@ -99,12 +116,16 @@ class MicEngine(private val ctx: Context) {
             Karaoke.running = false
             Karaoke.level = 0f
             if (Karaoke.status.startsWith("Pornit")) Karaoke.status = "Oprit"
+            stop = true
             Karaoke.controlsChanged()
         }
     }
 
+    @Volatile private var sysInfo = ""
+
+    /** Partea lentă (întrebări către Android), pe firul de diagnostic. */
     @Suppress("DEPRECATION")
-    private fun diagnostics(io: AudioIo, chain: VoiceChain): String {
+    private fun systemInfo(io: AudioIo): String {
         val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val mode = when (am.mode) {
             AudioManager.MODE_NORMAL -> "normal"
@@ -125,16 +146,23 @@ class MicEngine(private val ctx: Context) {
                 else -> "neconectat"
             }
         } catch (_: Exception) { "?" }
+        return buildString {
+            append("Microfon folosit: ${inDev?.let { Karaoke.inputLabel(it) } ?: "-"}\n")
+            append("Ieșire folosită: ${Karaoke.outputLabel(io.outputDevice())}\n")
+            append("Mod audio Android: $mode · Bluetooth apel (SCO): ${if (sco) "PORNIT" else "oprit"}\n")
+            append("Bluetooth media (A2DP): $btProfile${if (btMedia.isNotEmpty()) " ($btMedia)" else ""}\n")
+        }
+    }
+
+    /** Partea rapidă, pe firul audio (doar valori deja în memorie). */
+    private fun diagnostics(io: AudioIo, chain: VoiceChain): String {
         val notches = chain.feedback.notches
         val fb = if (!Karaoke.feedbackOn) "oprit"
         else if (notches.isEmpty()) "niciun fluierat prins"
         else "${notches.size} filtre: " + notches.joinToString { "${it.freq.toInt()} Hz" }
         return buildString {
             append("Motor: ${io.engineName} · ${io.sampleRate} Hz · bloc ${io.blockFrames} · buffer ${io.outputBufferFrames()}\n")
-            append("Microfon folosit: ${inDev?.let { Karaoke.inputLabel(it) } ?: "-"}\n")
-            append("Ieșire folosită: ${Karaoke.outputLabel(io.outputDevice())}\n")
-            append("Mod audio Android: $mode · Bluetooth apel (SCO): ${if (sco) "PORNIT" else "oprit"}\n")
-            append("Bluetooth media (A2DP): $btProfile${if (btMedia.isNotEmpty()) " ($btMedia)" else ""}\n")
+            append(sysInfo)
             append("Întreruperi sunet: ${io.underruns()} · Prag zgomot: ${if (!Karaoke.gateOn) "oprit" else if (chain.gateOpen) "deschis" else "închis"}")
             append(" · Limitator: ${if (!Karaoke.limiterOn) "oprit" else if (chain.limiting) "lucrează" else "liniștit"}\n")
             append("Anti-microfonie: $fb")

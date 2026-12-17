@@ -11,8 +11,9 @@ android {
         applicationId = "ro.karaoke.mic"
         minSdk = 29          // Android 10+: sursa de microfon VOICE_PERFORMANCE, făcută pentru karaoke
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 2
+        versionName = "1.1"
+        ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64") }
     }
     signingConfigs {
         getByName("debug") {
@@ -21,6 +22,9 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+    }
+    externalNativeBuild {
+        cmake { path = file("src/main/cpp/CMakeLists.txt") }
     }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17

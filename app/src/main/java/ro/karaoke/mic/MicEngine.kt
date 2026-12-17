@@ -1,20 +1,13 @@
 package ro.karaoke.mic
 
-import android.annotation.SuppressLint
+import android.bluetooth.BluetoothAdapter
+import android.bluetooth.BluetoothProfile
 import android.content.Context
-import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
-import android.media.AudioFormat
 import android.media.AudioManager
-import android.media.AudioRecord
-import android.media.AudioTrack
-import android.media.MediaRecorder
-import android.media.MicrophoneDirection
 import android.os.Process
-import kotlin.math.abs
-import kotlin.math.max
 
-/** Ia sunetul din microfon și îl dă imediat pe ieșirea curentă (difuzor, boxă Bluetooth, USB). */
+/** Ia sunetul din microfon, îl curăță / îi pune efecte și îl dă imediat pe ieșirea aleasă. */
 class MicEngine(private val ctx: Context) {
 
     @Volatile private var stop = false
@@ -28,131 +21,123 @@ class MicEngine(private val ctx: Context) {
 
     fun stop() {
         stop = true
-        thread?.join(1000)
+        thread?.join(1500)
         thread = null
     }
 
-    @SuppressLint("MissingPermission")
+    private fun openIo(): AudioIo? {
+        if (Karaoke.fastEngine) {
+            FastIo.open(ctx)?.let { return it }
+            Karaoke.status = "Motorul rapid n-a pornit pe acest telefon, folosesc motorul normal"
+        }
+        return try { JavaIo(ctx) } catch (e: Exception) {
+            Karaoke.status = "Nu pot porni microfonul: ${e.message}"
+            null
+        }
+    }
+
     private fun run() {
         Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO)
-        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
-        val rate = am.getProperty(AudioManager.PROPERTY_OUTPUT_SAMPLE_RATE)?.toIntOrNull() ?: 48000
-        val burst = am.getProperty(AudioManager.PROPERTY_OUTPUT_FRAMES_PER_BUFFER)?.toIntOrNull() ?: 256
-
-        val inFmt = AudioFormat.Builder().setSampleRate(rate)
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build()
-        val outFmt = AudioFormat.Builder().setSampleRate(rate)
-            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_OUT_MONO).build()
-        val minIn = AudioRecord.getMinBufferSize(rate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
-        val minOut = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT)
-
-        val rec: AudioRecord
-        val track: AudioTrack
-        try {
-            // VOICE_PERFORMANCE: sursa de microfon făcută de Android exact pentru karaoke
-            rec = AudioRecord.Builder()
-                .setAudioSource(MediaRecorder.AudioSource.VOICE_PERFORMANCE)
-                .setAudioFormat(inFmt)
-                .setBufferSizeInBytes(max(minIn, burst * 2 * 4))
-                .build()
-            track = AudioTrack.Builder()
-                .setAudioAttributes(
-                    AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
-                )
-                .setAudioFormat(outFmt)
-                .setBufferSizeInBytes(max(minOut, burst * 2 * 2))
-                .setTransferMode(AudioTrack.MODE_STREAM)
-                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-                .build()
-        } catch (e: Exception) {
-            Karaoke.status = "Nu pot porni microfonul: ${e.message}"
+        val fallbackNote = Karaoke.fastEngine
+        val io = openIo()
+        if (io == null) {
             Karaoke.running = false
-            Karaoke.changed()
+            Karaoke.controlsChanged()
             return
         }
-
-        // microfonul ales și direcția
-        if (Karaoke.inputId != 0) {
-            Karaoke.inputs(ctx).firstOrNull { it.id == Karaoke.inputId }?.let { rec.setPreferredDevice(it) }
-        }
-        when (Karaoke.direction) {
-            1 -> rec.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_TOWARDS_USER)
-            2 -> rec.setPreferredMicrophoneDirection(MicrophoneDirection.MIC_DIRECTION_AWAY_FROM_USER)
-        }
-
-        val buf = ShortArray(burst)
-        val echo = ShortArray(rate)            // ecou de până la 1 secundă
-        var echoPos = 0
+        val usedFast = io is FastIo
+        val chain = VoiceChain(io.sampleRate)
+        val buf = ShortArray(io.blockFrames)
+        var bursts = Karaoke.bufferBursts
+        var recorder: WavRecorder? = null
         try {
-            rec.startRecording()
-            track.play()
             Karaoke.running = true
-            Karaoke.status = "Pornit"
-            Karaoke.outputName = outputLabel(track.routedDevice)
-            val trackMs = track.bufferSizeInFrames * 1000 / rate
-            Karaoke.latencyMs = trackMs + burst * 2 * 1000 / rate
-            Karaoke.changed()
+            Karaoke.status = if (fallbackNote && !usedFast) "Pornit (motorul rapid n-a mers, folosesc normal)" else "Pornit"
+            Karaoke.controlsChanged()
 
             var lastUi = 0L
+            var lastDiag = 0L
             while (!stop) {
-                val n = rec.read(buf, 0, buf.size)
+                val n = io.read(buf, buf.size)
                 if (n <= 0) continue
-                val g = Karaoke.gain
-                val mix = Karaoke.echoMix
-                val delay = (Karaoke.echoDelayMs * rate / 1000).coerceIn(1, echo.size - 1)
-                var peak = 0
-                for (i in 0 until n) {
-                    var x = buf[i] * g
-                    if (mix > 0.01f) {
-                        val di = (echoPos - delay + echo.size) % echo.size
-                        val d = echo[di].toFloat()
-                        echo[echoPos] = clip(x + d * mix * 0.6f)   // ecoul se repetă, tot mai încet
-                        x += d * mix
-                    } else {
-                        echo[echoPos] = 0
-                    }
-                    echoPos = (echoPos + 1) % echo.size
-                    val s = clip(x)
-                    buf[i] = s
-                    val a = abs(s.toInt()); if (a > peak) peak = a
+
+                if (Karaoke.resetFeedback) { Karaoke.resetFeedback = false; chain.feedback.reset() }
+                if (Karaoke.bufferBursts != bursts) { bursts = Karaoke.bufferBursts; io.setBufferBursts(bursts) }
+
+                val peak = chain.process(buf, n)
+                io.write(buf, n)
+
+                // înregistrare: pornește / se oprește din mers
+                if (Karaoke.recordWanted && recorder == null) {
+                    recorder = WavRecorder.start(ctx, io.sampleRate)
+                    Karaoke.recordingName = recorder?.name
+                    if (recorder == null) { Karaoke.recordWanted = false; Karaoke.status = "Nu pot crea fișierul de înregistrare" }
+                    Karaoke.controlsChanged()
+                } else if (!Karaoke.recordWanted && recorder != null) {
+                    recorder.finish()
+                    recorder = null
+                    Karaoke.controlsChanged()
                 }
-                track.write(buf, 0, n)
-                Karaoke.level = peak / 32767f
+                recorder?.push(buf, n)
+
+                Karaoke.level = peak
                 val now = System.currentTimeMillis()
                 if (now - lastUi > 100) {
                     lastUi = now
-                    Karaoke.outputName = outputLabel(track.routedDevice)
+                    Karaoke.outputName = Karaoke.outputLabel(io.outputDevice())
+                    Karaoke.latencyMs = (io.outputBufferFrames() + io.blockFrames) * 1000 / io.sampleRate
+                    if (now - lastDiag > 500) { lastDiag = now; Karaoke.diag = diagnostics(io, chain) }
                     Karaoke.changed()
                 }
             }
         } catch (e: Exception) {
             Karaoke.status = "Eroare: ${e.message}"
         } finally {
-            try { rec.stop() } catch (_: Exception) {}
-            try { track.stop() } catch (_: Exception) {}
-            rec.release()
-            track.release()
+            recorder?.finish()
+            Karaoke.recordWanted = false
+            io.close()
             Karaoke.running = false
             Karaoke.level = 0f
-            if (Karaoke.status == "Pornit") Karaoke.status = "Oprit"
-            Karaoke.changed()
+            if (Karaoke.status.startsWith("Pornit")) Karaoke.status = "Oprit"
+            Karaoke.controlsChanged()
         }
     }
 
-    private fun clip(v: Float): Short = v.coerceIn(-32768f, 32767f).toInt().toShort()
-
-    private fun outputLabel(d: AudioDeviceInfo?): String {
-        if (d == null) return "-"
-        val kind = when (d.type) {
-            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "Difuzorul telefonului"
-            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "Casca telefonului"
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth"
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "Căști cu fir"
-            AudioDeviceInfo.TYPE_USB_DEVICE, AudioDeviceInfo.TYPE_USB_HEADSET -> "USB"
-            else -> "Ieșire audio"
+    @Suppress("DEPRECATION")
+    private fun diagnostics(io: AudioIo, chain: VoiceChain): String {
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        val mode = when (am.mode) {
+            AudioManager.MODE_NORMAL -> "normal"
+            AudioManager.MODE_IN_CALL -> "APEL"
+            AudioManager.MODE_IN_COMMUNICATION -> "CONVORBIRE (VoIP)"
+            AudioManager.MODE_RINGTONE -> "sună"
+            else -> am.mode.toString()
         }
-        val name = d.productName?.toString()?.takeIf { it.isNotBlank() && d.type != AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
-        return if (name != null) "$kind: $name" else kind
+        val inDev = io.inputDevice()
+        val btMedia = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP }
+            .joinToString { it.productName?.toString() ?: "?" }
+        val sco = try { am.isBluetoothScoOn } catch (_: Exception) { false }
+        val btProfile = try {
+            when (BluetoothAdapter.getDefaultAdapter()?.getProfileConnectionState(BluetoothProfile.A2DP)) {
+                BluetoothProfile.STATE_CONNECTED -> "conectat"
+                null -> "-"
+                else -> "neconectat"
+            }
+        } catch (_: Exception) { "?" }
+        val notches = chain.feedback.notches
+        val fb = if (!Karaoke.feedbackOn) "oprit"
+        else if (notches.isEmpty()) "niciun fluierat prins"
+        else "${notches.size} filtre: " + notches.joinToString { "${it.freq.toInt()} Hz" }
+        return buildString {
+            append("Motor: ${io.engineName} · ${io.sampleRate} Hz · bloc ${io.blockFrames} · buffer ${io.outputBufferFrames()}\n")
+            append("Microfon folosit: ${inDev?.let { Karaoke.inputLabel(it) } ?: "-"}\n")
+            append("Ieșire folosită: ${Karaoke.outputLabel(io.outputDevice())}\n")
+            append("Mod audio Android: $mode · Bluetooth apel (SCO): ${if (sco) "PORNIT" else "oprit"}\n")
+            append("Bluetooth media (A2DP): $btProfile${if (btMedia.isNotEmpty()) " ($btMedia)" else ""}\n")
+            append("Întreruperi sunet: ${io.underruns()} · Prag zgomot: ${if (!Karaoke.gateOn) "oprit" else if (chain.gateOpen) "deschis" else "închis"}")
+            append(" · Limitator: ${if (!Karaoke.limiterOn) "oprit" else if (chain.limiting) "lucrează" else "liniștit"}\n")
+            append("Anti-microfonie: $fb")
+        }
     }
 }

@@ -49,6 +49,9 @@ class MicEngine(private val ctx: Context) {
         val chain = VoiceChain(io.sampleRate)
         val buf = ShortArray(io.blockFrames)
         var bursts = Karaoke.bufferBursts
+        var userBursts = bursts
+        var lastAdapt = 0L
+        var lastUnderruns = io.underruns()
         var recorder: WavRecorder? = null
         try {
             Karaoke.running = true
@@ -60,7 +63,11 @@ class MicEngine(private val ctx: Context) {
                 while (!stop) {
                     try {
                         sysInfo = systemInfo(io)
-                        Karaoke.outputName = Karaoke.outputLabel(io.outputDevice())
+                        val out = io.outputDevice()
+                        Karaoke.outputName = Karaoke.outputLabel(out)
+                        btOut = out != null && (out.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                            out.type == AudioDeviceInfo.TYPE_HEARING_AID ||
+                            (android.os.Build.VERSION.SDK_INT >= 31 && out.type == AudioDeviceInfo.TYPE_BLE_HEADSET))
                     } catch (_: Exception) {}
                     try { Thread.sleep(700) } catch (_: InterruptedException) { break }
                 }
@@ -79,7 +86,24 @@ class MicEngine(private val ctx: Context) {
                 errors = 0
 
                 if (Karaoke.resetFeedback) { Karaoke.resetFeedback = false; chain.feedback.reset() }
-                if (Karaoke.bufferBursts != bursts) { bursts = Karaoke.bufferBursts; io.setBufferBursts(bursts) }
+                // buffer: pornește de la setarea ta; pe Bluetooth are un minim sigur; crește singur la întreruperi
+                if (Karaoke.bufferBursts != userBursts) {
+                    userBursts = Karaoke.bufferBursts
+                    bursts = userBursts
+                    io.setBufferBursts(bursts)
+                }
+                val tNow = System.currentTimeMillis()
+                if (tNow - lastAdapt > 500) {
+                    lastAdapt = tNow
+                    val btFloor = (io.sampleRate * 40 / 1000 + io.blockFrames - 1) / io.blockFrames   // ~40 ms
+                    val u = io.underruns()
+                    var want = bursts
+                    if (btOut && want < btFloor) want = btFloor
+                    if (u - lastUnderruns > 3) want = maxOf(want, bursts * 3 / 2 + 1)
+                    want = want.coerceAtMost(io.maxBursts)
+                    if (want != bursts) { bursts = want; io.setBufferBursts(bursts) }
+                    lastUnderruns = u
+                }
 
                 val peak = chain.process(buf, n)
                 io.write(buf, n)
@@ -122,6 +146,7 @@ class MicEngine(private val ctx: Context) {
     }
 
     @Volatile private var sysInfo = ""
+    @Volatile private var btOut = false
 
     /** Partea lentă (întrebări către Android), pe firul de diagnostic. */
     @Suppress("DEPRECATION")

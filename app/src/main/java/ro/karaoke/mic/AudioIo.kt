@@ -19,6 +19,8 @@ interface AudioIo {
     val blockFrames: Int
     fun read(buf: ShortArray, n: Int): Int
     fun write(buf: ShortArray, n: Int)
+    /** Cât de mare poate fi bufferul de ieșire, în blocuri. */
+    val maxBursts: Int
     fun setBufferBursts(bursts: Int)
     /** Câte cadre stau în bufferul de ieșire (pentru întârziere). */
     fun outputBufferFrames(): Int
@@ -64,7 +66,8 @@ class JavaIo @SuppressLint("MissingPermission") constructor(private val ctx: Con
                     .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
             )
             .setAudioFormat(outFmt)
-            .setBufferSizeInBytes(max(minOut, blockFrames * 2 * 8))
+            // loc pentru ~200 ms: pe Bluetooth Android are nevoie de un buffer mult mai mare decât pe difuzor
+            .setBufferSizeInBytes(max(minOut * 2, sampleRate / 5 * 2))
             .setTransferMode(AudioTrack.MODE_STREAM)
             .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
             .build()
@@ -79,10 +82,11 @@ class JavaIo @SuppressLint("MissingPermission") constructor(private val ctx: Con
         track.play()
     }
 
+    override val maxBursts get() = (track.bufferCapacityInFrames / blockFrames).coerceAtLeast(1)
     override fun read(buf: ShortArray, n: Int) = rec.read(buf, 0, n)
     override fun write(buf: ShortArray, n: Int) { track.write(buf, 0, n) }
     override fun setBufferBursts(bursts: Int) {
-        try { track.setBufferSizeInFrames(blockFrames * bursts.coerceIn(1, 8)) } catch (_: Exception) {}
+        try { track.setBufferSizeInFrames(blockFrames * bursts.coerceIn(1, maxBursts)) } catch (_: Exception) {}
     }
     override fun outputBufferFrames() = track.bufferSizeInFrames
     override fun underruns() = track.underrunCount
@@ -109,7 +113,8 @@ class FastIo private constructor(private val ctx: Context, private val h: Long) 
 
     override fun read(buf: ShortArray, n: Int) = nativeRead(h, buf, n)
     override fun write(buf: ShortArray, n: Int) { nativeWrite(h, buf, n) }
-    override fun setBufferBursts(bursts: Int) = nativeSetBuffer(h, bursts.coerceIn(1, 8))
+    override val maxBursts get() = (info[8] / blockFrames.coerceAtLeast(1)).coerceAtLeast(1)
+    override fun setBufferBursts(bursts: Int) = nativeSetBuffer(h, bursts.coerceIn(1, maxBursts))
     override fun outputBufferFrames() = info[2]
     override fun underruns() = info[7]
     override fun inputDevice() = findDevice(ctx, info[3], AudioManager.GET_DEVICES_INPUTS)

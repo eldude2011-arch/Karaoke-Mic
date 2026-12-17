@@ -93,11 +93,11 @@ Java_ro_karaoke_mic_FastIo_nativeWrite(JNIEnv *env, jclass, jlong h, jshortArray
     return r;
 }
 
-/** [rata, bloc, buffer ieșire, id microfon, id ieșire, exclusiv in, exclusiv out, underrun-uri] */
+/** [rata, bloc, buffer ieșire, id microfon, id ieșire, exclusiv in, exclusiv out, underrun-uri, capacitate] */
 JNIEXPORT jintArray JNICALL
 Java_ro_karaoke_mic_FastIo_nativeInfo(JNIEnv *env, jclass, jlong h) {
     auto *d = reinterpret_cast<Duplex *>(h);
-    jint v[8];
+    jint v[9];
     v[0] = AAudioStream_getSampleRate(d->out);
     v[1] = AAudioStream_getFramesPerBurst(d->out);
     v[2] = AAudioStream_getBufferSizeInFrames(d->out);
@@ -106,8 +106,9 @@ Java_ro_karaoke_mic_FastIo_nativeInfo(JNIEnv *env, jclass, jlong h) {
     v[5] = AAudioStream_getSharingMode(d->in) == AAUDIO_SHARING_MODE_EXCLUSIVE ? 1 : 0;
     v[6] = AAudioStream_getSharingMode(d->out) == AAUDIO_SHARING_MODE_EXCLUSIVE ? 1 : 0;
     v[7] = AAudioStream_getXRunCount(d->out);
-    jintArray a = env->NewIntArray(8);
-    env->SetIntArrayRegion(a, 0, 8, v);
+    v[8] = AAudioStream_getBufferCapacityInFrames(d->out);
+    jintArray a = env->NewIntArray(9);
+    env->SetIntArrayRegion(a, 0, 9, v);
     return a;
 }
 

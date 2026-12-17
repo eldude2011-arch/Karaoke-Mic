@@ -257,7 +257,7 @@ class MainActivity : Activity() {
         root.addView(slider("Buffer ieșire", 1, 8, Karaoke.bufferBursts, { "$it bloc" + if (it == 1) "" else "uri" }) {
             Karaoke.bufferBursts = it
         })
-        root.addView(hint("Mai mic = întârziere mai mică. Dacă auzi pocnituri sau întreruperi, mărește-l. Pe Bluetooth întârzierea vine mai ales din Bluetooth."))
+        root.addView(hint("Pornește de aici și crește singur dacă apar întreruperi (pe Bluetooth pornește direct mai mare). Mai mic = întârziere mai mică."))
         toggle(root, "Anunță „se redă” (pentru mașină / boxă)", Karaoke.mediaSession,
             hint("Unele mașini trec pe Bluetooth doar când telefonul spune că redă ceva. Butonul play/pauză de pe volan pune microfonul pe mut.")) {
             Karaoke.mediaSession = it
